@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The Mac speaks plain http/ws on port 7337 at addresses known only at pairing time
+  (Tailscale 100.x, the hotspot gateway, 127.0.0.1 over USB), so no domain list can name them.
+  Tailscale encrypts its own tunnel; every call still needs this phone's key or a one-time ticket.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

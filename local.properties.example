@@ -1,0 +1,7 @@
+sdk.dir=/Users/<you>/Library/Android/sdk
+
+# Analytics: leave empty to build without analytics (the apps run fine without them).
+heybuddy.clarity.appProjectId=
+heybuddy.clarity.websiteProjectId=
+heybuddy.ga.mac.measurementId=
+heybuddy.ga.mac.apiSecret=

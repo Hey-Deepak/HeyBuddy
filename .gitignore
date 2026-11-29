@@ -1,0 +1,31 @@
+.gradle/
+build/
+.kotlin/
+local.properties
+.idea/
+*.iml
+.DS_Store
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Xcode
+iosApp/build/
+xcuserdata/
+*.xcworkspace/xcuserdata/
+DerivedData/
+
+# Secrets never live in the repo
+.env
+*.jks
+*.keystore
+
+# Firebase / analytics config: kept out of the open-source repo (see "Privacy" in docs/design.md)
+phoneApp/google-services.json
+iosApp/**/GoogleService-Info.plist
+
+# Generated from local.properties by scripts/ios-config.sh
+iosApp/Config/Analytics.xcconfig
+
+# secret-guard: your own emails/names to block (never committed)
+.secret-guard-personal

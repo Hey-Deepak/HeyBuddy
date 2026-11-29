@@ -1,0 +1,436 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<style>/*XTERM_CSS*/</style>
+<style>
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #080A10; overflow: hidden; }
+  /* Fixed to the viewport so the size never depends on a parent's height. */
+  #term { position: fixed; top: 0; right: 0; bottom: 0; left: 0;
+          touch-action: none; user-select: none; -webkit-user-select: none; -webkit-tap-highlight-color: transparent; }
+  /* Padding on .xterm, not #term: addon-fit subtracts only the terminal element's own padding, so padding on the
+     parent made it fit one row too many and clip the last line. */
+  #term .xterm { height: 100%; padding: 4px; box-sizing: border-box; }
+  /* xterm.css paints the viewport black, which would show in that padding. */
+  #term .xterm-viewport { background-color: #080A10 !important; }
+  /* Symbols such as U+23FA and U+23F8 would otherwise fall back to the colour emoji font. */
+  html, body, .xterm, .xterm-rows { font-variant-emoji: text; }
+</style>
+</head>
+<body>
+<div id="term"></div>
+<script>/*CONFIG*/</script>
+<script>/*XTERM_JS*/</script>
+<script>/*FIT_JS*/</script>
+<script>
+(function () {
+  var SOCKET_SCHEME = "ws://";
+  var FONT_SIZE = 13;
+  var SCROLLBACK_LINES = 2000;
+  var LOST_REASON = "connection lost";
+  // Same bounds the Mac clamps to; a smaller fit means the container has no real size yet.
+  var MIN_COLS = 20;
+  var MIN_ROWS = 5;
+  var WAIT_POLL_MS = 150;
+  var WAIT_LOG_EVERY = 20;
+  // Indic scripts and symbols fall back to these text fonts before the system's own pick (which may be colour emoji).
+  var FONT_STACK = 'monospace, "Noto Sans Devanagari", "Noto Sans Gujarati", "Noto Sans Symbols 2", "Noto Sans Symbols"';
+  var FORBIDDEN_REASON = "forbidden";
+  var UNKNOWN_REASON = "unknown terminal";
+  // The Mac's close reasons that mean "don't come back" (shared TerminalCloseReasons).
+  var FINAL_REASONS = ["terminal ended", UNKNOWN_REASON, FORBIDDEN_REASON, "phone removed"];
+  // Policy violation: the Mac refused this socket (bad ticket, removed phone). Retrying would loop.
+  var CLOSE_POLICY = 1008;
+  var RECONNECT_INITIAL_MS = 1000;
+  var RECONNECT_MAX_MS = 10000;
+  // A connection only counts once it carried data or stayed up this long; until then retries keep backing off.
+  var STABLE_OPEN_MS = 3000;
+  // Native code answers a ticket request in about 10 s at the very worst (two 5 s timeouts).
+  var TICKET_TIMEOUT_MS = 15000;
+  var TICKET_STATUS_OK = "ok";
+  var TICKET_STATUS_NOT_FOUND = "notfound";
+  var TICKET_STATUS_FORBIDDEN = "forbidden";
+  // Finger travel before a touch counts as a drag, and fling tuning (friction is per 16 ms frame).
+  var DRAG_SLOP_PX = 10;
+  var FLING_MIN_SPEED = 0.15;
+  var FLING_START_SPEED = 0.3;
+  var FLING_FRICTION = 0.95;
+  var FLING_FRAME_MS = 16;
+  var VELOCITY_WINDOW_MS = 100;
+  var MOUSE_REPORT = /^\x1b\[(?:<[\d;]+[Mm]|M[\s\S]{3})$/;
+  // Indic blocks (Devanagari..Sinhala) plus ZWNJ/ZWJ.
+  var INDIC_RUN = /[\u0900-\u0DFF\u200C\u200D]{2,}/g;
+  // One syllable = a letter, its marks and virama-joined letters; the browser spaces it as one unit,
+  // so a joined syllable fills exactly its cells.
+  var VIRAMAS = "\u094D\u09CD\u0A4D\u0ACD\u0B4D\u0BCD\u0C4D\u0CCD\u0D4D\u0DCA";
+  var SYLLABLE = new RegExp("\\p{L}(?:[\\p{M}\\u200C\\u200D]|(?<=[" + VIRAMAS + "]\\u200D?)\\p{L})*", "gu");
+
+  var config = window.HEY_TERM || {};
+  var debug = config.debug === true;
+  var bridge = nativeBridge();
+  var ended = false;
+  var ctrlArmed = false;
+  var socket = null;
+  var started = false;
+  var everConnected = false;
+  // While the screen is being left or the app is paused, no resize frame may reach the Mac.
+  var paused = false;
+  var focusBeforeDrop = false;
+  var dropped = false;
+  var reconnectDelay = RECONNECT_INITIAL_MS;
+  var lastSent = "";
+  var waitTicks = 0;
+  var encoder = new TextEncoder();
+
+  // Android injects an object; iOS has a WKScriptMessageHandler. Both get the same four calls.
+  function nativeBridge() {
+    var android = window.HeyBuddyAndroid;
+    if (android) {
+      return {
+        onEnded: function (reason) { android.onEnded(reason); },
+        onCtrlTyped: function (typed) { android.onCtrlTyped(typed); },
+        onReconnecting: function (active) { android.onReconnecting(active); },
+        requestTicket: function (id) { android.requestTicket(id); },
+        log: function (line) { android.log(line); }
+      };
+    }
+    var ios = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.heyBuddy;
+    if (ios) {
+      var post = function (event, value) { ios.postMessage({ event: event, value: String(value) }); };
+      return {
+        onEnded: function (reason) { post("ended", reason); },
+        onCtrlTyped: function (typed) { post("ctrlTyped", typed); },
+        onReconnecting: function (active) { post("reconnecting", active); },
+        requestTicket: function (id) { post("ticket", id); },
+        log: function (line) { post("log", line); }
+      };
+    }
+    return null;
+  }
+
+  function log(message) {
+    if (!debug) return;
+    if (bridge) bridge.log(message); else console.log("[term] " + message);
+  }
+  if (debug) window.addEventListener("error", function (e) { log("error " + e.message + " line " + e.lineno); });
+
+  function notifyEnded(reason) {
+    if (ended) return;
+    ended = true;
+    if (bridge) bridge.onEnded(reason || LOST_REASON);
+  }
+
+  var base = config.socket || "";
+  if (base.indexOf(SOCKET_SCHEME) !== 0) { notifyEnded(LOST_REASON); return; }
+
+  var term = new Terminal({
+    fontFamily: FONT_STACK,
+    fontSize: FONT_SIZE,
+    cursorBlink: true,
+    scrollback: SCROLLBACK_LINES,
+    allowProposedApi: true,
+    theme: {
+      background: "#080A10",
+      foreground: "#E8E6DF",
+      cursor: "#F5A623",
+      selectionBackground: "#1C1200"
+    }
+  });
+  var fit = new FitAddon.FitAddon();
+  term.loadAddon(fit);
+  var container = document.getElementById("term");
+  term.open(container);
+
+  // Cells stay one per code point (as in tmux); joining only makes each syllable shape in one span.
+  term.registerCharacterJoiner(function (text) {
+    var ranges = [];
+    var run;
+    INDIC_RUN.lastIndex = 0;
+    while ((run = INDIC_RUN.exec(text)) !== null) {
+      var syllable;
+      SYLLABLE.lastIndex = 0;
+      while ((syllable = SYLLABLE.exec(run[0])) !== null) {
+        var start = run.index + syllable.index;
+        if (syllable[0].length > 1) ranges.push([start, start + syllable[0].length]);
+      }
+    }
+    return ranges;
+  });
+
+  function isOpen() { return socket && socket.readyState === WebSocket.OPEN; }
+  function sendText(text) { if (isOpen()) socket.send(encoder.encode(text)); }
+
+  function sendResize() {
+    var size = term.cols + "x" + term.rows;
+    if (paused || document.hidden || !isOpen() || size === lastSent) return;
+    lastSent = size;
+    socket.send(JSON.stringify({ resize: { cols: term.cols, rows: term.rows } }));
+    log("resize sent " + size);
+  }
+
+  function setReconnecting(active) {
+    log(active ? "reconnecting" : "connected");
+    if (bridge && bridge.onReconnecting) bridge.onReconnecting(active);
+  }
+
+  function scheduleReconnect() {
+    setReconnecting(true);
+    var delay = reconnectDelay;
+    reconnectDelay = Math.min(reconnectDelay * 2, RECONNECT_MAX_MS);
+    setTimeout(openSocket, delay);
+  }
+
+  // The Mac accepts this page's socket (Origin "null") only with a one-time ticket that native code fetches for it.
+  var ticketId = 0;
+  var ticketTimer = null;
+
+  function openSocket() {
+    if (ended) return;
+    if (!bridge || !bridge.requestTicket) { connect(""); return; }
+    var id = ++ticketId;
+    clearTimeout(ticketTimer);
+    ticketTimer = setTimeout(function () { if (id === ticketId) ticketResult(id, "timeout", ""); }, TICKET_TIMEOUT_MS);
+    bridge.requestTicket(id);
+  }
+
+  // Native code also passes the socket address, which follows the Mac if it moved (Tailscale to hotspot, say).
+  function ticketResult(id, status, ticket, socketUrl) {
+    if (id !== ticketId || ended) return;
+    ticketId++;
+    clearTimeout(ticketTimer);
+    if (socketUrl && socketUrl.indexOf(SOCKET_SCHEME) === 0) base = socketUrl;
+    if (status === TICKET_STATUS_OK && ticket) { connect(ticket); return; }
+    log("ticket " + status);
+    if (status === TICKET_STATUS_NOT_FOUND) notifyEnded(UNKNOWN_REASON);
+    else if (status === TICKET_STATUS_FORBIDDEN) notifyEnded(FORBIDDEN_REASON);
+    else scheduleReconnect();
+  }
+
+  function connect(ticket) {
+    log("open socket " + term.cols + "x" + term.rows);
+    var url = base + "?cols=" + term.cols + "&rows=" + term.rows + (ticket ? "&ticket=" + encodeURIComponent(ticket) : "");
+    var mine = new WebSocket(url);
+    socket = mine;
+    mine.binaryType = "arraybuffer";
+    var stableTimer = null;
+    var proven = false;
+    function prove() {
+      if (proven || mine !== socket) return;
+      proven = true;
+      reconnectDelay = RECONNECT_INITIAL_MS;
+    }
+    mine.onopen = function () {
+      stableTimer = setTimeout(prove, STABLE_OPEN_MS);
+      // The Mac re-attaches and redraws the whole screen, so drop what the old connection left.
+      if (everConnected) term.reset();
+      // Only a terminal that had focus before the drop gets it back, so a closed keyboard stays closed.
+      if (!everConnected || focusBeforeDrop) term.focus();
+      everConnected = true;
+      dropped = false;
+      setReconnecting(false);
+      lastSent = "";
+      sendResize();
+    };
+    mine.onmessage = function (event) {
+      if (typeof event.data !== "string") prove();
+      term.write(typeof event.data === "string" ? event.data : new Uint8Array(event.data));
+    };
+    mine.onclose = function (event) {
+      clearTimeout(stableTimer);
+      if (mine !== socket || ended) return;
+      var reason = (event.reason || "").toLowerCase();
+      log("closed " + event.code + " " + reason);
+      if (FINAL_REASONS.indexOf(reason) >= 0) { notifyEnded(reason); return; }
+      if (event.code === CLOSE_POLICY) { notifyEnded(reason || FORBIDDEN_REASON); return; }
+      if (!dropped) { dropped = true; focusBeforeDrop = document.activeElement === term.textarea; }
+      scheduleReconnect();
+    };
+  }
+
+  // Null until the container has a real size; the fit addon clamps to 1 row, which would hide that.
+  function validFit() {
+    var dims = fit.proposeDimensions();
+    if (!dims || !isFinite(dims.cols) || !isFinite(dims.rows)) return null;
+    if (dims.cols < MIN_COLS || dims.rows < MIN_ROWS) return null;
+    return dims;
+  }
+
+  function refit() {
+    var dims = validFit();
+    if (!dims) {
+      if (debug && waitTicks++ % WAIT_LOG_EVERY === 0) {
+        log("no valid fit yet: container " + container.clientWidth + "x" + container.clientHeight +
+            ", window " + window.innerWidth + "x" + window.innerHeight);
+      }
+      return;
+    }
+    fit.fit();
+    if (started) sendResize(); else { started = true; stopWaiting(); openSocket(); }
+  }
+
+  var waitTimer = setInterval(refit, WAIT_POLL_MS);
+  function stopWaiting() { clearInterval(waitTimer); }
+
+  var fitQueued = false;
+  function scheduleFit() {
+    if (fitQueued) return;
+    fitQueued = true;
+    requestAnimationFrame(function () { fitQueued = false; refit(); });
+  }
+
+  new ResizeObserver(scheduleFit).observe(container);
+  window.addEventListener("resize", scheduleFit);
+  window.addEventListener("orientationchange", scheduleFit);
+  if (window.visualViewport) window.visualViewport.addEventListener("resize", scheduleFit);
+  // Cell size changes once the real font loads.
+  if (document.fonts && document.fonts.ready) document.fonts.ready.then(scheduleFit);
+  refit();
+
+  term.onData(function (data) {
+    if (MOUSE_REPORT.test(data)) return;
+    if (ctrlArmed && bridge) {
+      ctrlArmed = false;
+      bridge.onCtrlTyped(data);
+    } else {
+      sendText(data);
+    }
+  });
+  term.onBinary(function (data) {
+    if (!isOpen() || MOUSE_REPORT.test(data)) return;
+    var bytes = new Uint8Array(data.length);
+    for (var i = 0; i < data.length; i++) bytes[i] = data.charCodeAt(i) & 0xff;
+    socket.send(bytes);
+  });
+
+  // xterm diffs the textarea once per keydown(229); fast bursts of IME-style keys all diff against the same
+  // old value and re-send the overlap. Diff against what was last sent instead.
+  (function dedupeBurstedTextareaDiffs() {
+    var helper = term._core && term._core._compositionHelper;
+    var area = term.textarea;
+    if (!helper || !area || typeof helper._handleAnyTextareaChanges !== "function") return;
+    var DEL = "\x7f";
+    var known = area.value;
+    var pending = 0;
+    helper._handleAnyTextareaChanges = function () {
+      if (pending === 0) known = area.value;
+      pending++;
+      setTimeout(function () {
+        pending--;
+        if (helper._isComposing) { known = area.value; return; }
+        var now = area.value;
+        var before = known;
+        known = now;
+        if (now.length > before.length) helper._coreService.triggerDataEvent(now.replace(before, ""), true);
+        else if (now.length < before.length) helper._coreService.triggerDataEvent(DEL, true);
+        else if (now !== before) helper._coreService.triggerDataEvent(now, true);
+      }, 0);
+    };
+    // Text the keypress path already sent must not be diffed again.
+    area.addEventListener("input", function () {
+      if (pending === 0 || term._core._keyPressHandled) known = area.value;
+    });
+  })();
+
+  // Touch never reaches xterm: it would report taps and drags as mouse events to the Mac. A tap only focuses,
+  // a vertical drag becomes scroll frames for the Mac (positive = older output).
+  var touch = null;
+  var pendingLines = 0;
+  var lineRemainder = 0;
+  var flushQueued = false;
+  var flingFrame = 0;
+  var dragged = false;
+
+  function cellHeight() {
+    var screen = term.element && term.element.querySelector(".xterm-screen");
+    return screen && term.rows ? screen.getBoundingClientRect().height / term.rows : FONT_SIZE;
+  }
+
+  function flushScroll() {
+    flushQueued = false;
+    if (pendingLines === 0) return;
+    var lines = pendingLines;
+    pendingLines = 0;
+    if (isOpen()) socket.send(JSON.stringify({ scroll: lines }));
+  }
+
+  function addScrollPixels(pixels) {
+    lineRemainder += pixels / cellHeight();
+    var whole = Math.trunc(lineRemainder);
+    if (whole === 0) return;
+    lineRemainder -= whole;
+    pendingLines += whole;
+    if (!flushQueued) { flushQueued = true; requestAnimationFrame(flushScroll); }
+  }
+
+  function fling(speed) {
+    var last = performance.now();
+    function step(now) {
+      var elapsed = now - last;
+      last = now;
+      speed *= Math.pow(FLING_FRICTION, elapsed / FLING_FRAME_MS);
+      if (Math.abs(speed) < FLING_MIN_SPEED) { flingFrame = 0; return; }
+      addScrollPixels(speed * elapsed);
+      flingFrame = requestAnimationFrame(step);
+    }
+    flingFrame = requestAnimationFrame(step);
+  }
+
+  container.addEventListener("touchstart", function (e) {
+    e.stopPropagation();
+    cancelAnimationFrame(flingFrame);
+    var point = e.touches[0];
+    touch = { y: point.clientY, startY: point.clientY, samples: [{ t: e.timeStamp, y: point.clientY }] };
+    dragged = false;
+    lineRemainder = 0;
+  }, { capture: true, passive: true });
+
+  container.addEventListener("touchmove", function (e) {
+    e.stopPropagation();
+    e.preventDefault();
+    if (!touch) return;
+    var y = e.touches[0].clientY;
+    if (Math.abs(y - touch.startY) > DRAG_SLOP_PX) dragged = true;
+    if (dragged) addScrollPixels(y - touch.y);
+    touch.y = y;
+    touch.samples.push({ t: e.timeStamp, y: y });
+    while (touch.samples.length > 1 && e.timeStamp - touch.samples[0].t > VELOCITY_WINDOW_MS) touch.samples.shift();
+  }, { capture: true, passive: false });
+
+  container.addEventListener("touchend", function (e) {
+    e.stopPropagation();
+    if (touch && dragged && touch.samples.length > 1) {
+      var first = touch.samples[0];
+      var lastSample = touch.samples[touch.samples.length - 1];
+      var speed = (lastSample.y - first.y) / Math.max(lastSample.t - first.t, 1);
+      if (Math.abs(speed) > FLING_START_SPEED) fling(speed);
+    }
+    touch = null;
+  }, { capture: true, passive: true });
+
+  container.addEventListener("touchcancel", function () { touch = null; }, { capture: true, passive: true });
+
+  // Compat mouse events follow a tap; swallow them before xterm sees them, then focus ourselves.
+  ["mousedown", "mouseup", "mousemove", "dblclick", "wheel", "contextmenu"].forEach(function (type) {
+    container.addEventListener(type, function (e) { e.stopPropagation(); e.preventDefault(); }, true);
+  });
+  container.addEventListener("click", function (e) {
+    e.stopPropagation();
+    if (!dragged) term.focus();
+  }, true);
+
+  window.addEventListener("pagehide", function () { paused = true; });
+  document.addEventListener("visibilitychange", function () { if (document.hidden) paused = true; else { paused = false; scheduleFit(); } });
+
+  window.heyTerm = {
+    send: sendText,
+    setCtrl: function (armed) { ctrlArmed = !!armed; },
+    refit: scheduleFit,
+    ticketResult: ticketResult,
+    pause: function () { paused = true; },
+    resume: function () { paused = false; scheduleFit(); }
+  };
+})();
+</script>
+</body>
+</html>

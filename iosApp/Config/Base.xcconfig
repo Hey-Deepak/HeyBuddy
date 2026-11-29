@@ -1,0 +1,2 @@
+// Tracked. Pulls in the git-ignored values written by scripts/ios-config.sh; missing means analytics off.
+#include? "Analytics.xcconfig"

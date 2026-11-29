@@ -1,0 +1,16 @@
+Warning: client version "1.98.5" != tailscaled server version "1.96.0"
+{
+  "Version": "1.96.0",
+  "BackendState": "Stopped",
+  "AuthURL": "",
+  "TailscaleIPs": [
+    "100.64.12.34"
+  ],
+  "Self": {
+    "HostName": "Studio-Mac",
+    "DNSName": "studio-mac.example-tailnet.ts.net.",
+    "TailscaleIPs": [
+      "100.64.12.34"
+    ]
+  }
+}
