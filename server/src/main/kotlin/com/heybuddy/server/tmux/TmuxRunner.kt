@@ -18,13 +18,10 @@ data class TmuxSession(
 interface TmuxRunner {
     val tmuxPath: String?
 
-    /** Base arguments every tmux call starts with (binary, and the socket in tests). */
+    /** Base arguments every tmux call starts with (binary, -u, and the socket in tests). */
     fun baseCommand(): List<String>?
 
     fun listSessions(): List<TmuxSession>
-
-    /** Positive [lines] = older output. Returns true when tmux took the scroll. */
-    fun scrollPane(session: String, lines: Int): Boolean
 
     /** Leaves copy-mode if the pane is in it. */
     fun cancelPaneMode(session: String)
@@ -40,7 +37,8 @@ class TmuxCli(
 
     override fun baseCommand(): List<String>? {
         val path = tmuxPath ?: return null
-        return listOf(path) + (socketName?.let { listOf("-L", it) } ?: emptyList())
+        // -u: opened from Finder the app has no LANG, and tmux would then turn tabs in -F output into "_" and mangle non-ASCII.
+        return listOf(path, "-u") + (socketName?.let { listOf("-L", it) } ?: emptyList())
     }
 
     override fun listSessions(): List<TmuxSession> {
@@ -49,18 +47,6 @@ class TmuxCli(
         // "no server running" exits 1: no sessions.
         if (!result.ok) return emptyList()
         return parseSessions(result.output)
-    }
-
-    override fun scrollPane(session: String, lines: Int): Boolean {
-        if (lines == 0) return false
-        val target = paneTarget(session)
-        if (lines > 0) {
-            // -e: reaching the bottom leaves copy-mode by itself.
-            if (!tmux("copy-mode", "-e", "-t", target)) return false
-            return tmux("send-keys", "-t", target, "-X", "-N", lines.toString(), "scroll-up")
-        }
-        if (!isPaneInMode(session)) return false
-        return tmux("send-keys", "-t", target, "-X", "-N", (-lines).toString(), "scroll-down")
     }
 
     override fun cancelPaneMode(session: String) {

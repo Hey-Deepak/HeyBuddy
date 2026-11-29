@@ -42,12 +42,12 @@ class TerminalBridge(
     override val output: Flow<ByteArray> = chunks.receiveAsFlow()
 
     init {
-        // -u: the app may run without a UTF-8 locale, and tmux would then mangle non-ASCII. "=" forces an exact name match.
+        // tmuxCommand already carries -u. "=" forces an exact name match.
         val env = System.getenv().toMutableMap().apply {
             put("TERM", "xterm-256color")
             remove("TMUX")
         }
-        process = PtyProcessBuilder((tmuxCommand + listOf("-u", "attach-session", "-t", "=$sessionName")).toTypedArray())
+        process = PtyProcessBuilder((tmuxCommand + listOf("attach-session", "-t", "=$sessionName")).toTypedArray())
             .setEnvironment(env)
             .setInitialColumns(cols.coerceIn(MIN_COLS, MAX_COLS))
             .setInitialRows(rows.coerceIn(MIN_ROWS, MAX_ROWS))

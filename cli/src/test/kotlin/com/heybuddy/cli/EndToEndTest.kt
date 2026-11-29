@@ -42,8 +42,6 @@ class EndToEndTest {
 
         override fun listSessions() = sessions
 
-        override fun scrollPane(session: String, lines: Int) = true
-
         override fun cancelPaneMode(session: String) = Unit
     }
 

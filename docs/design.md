@@ -87,7 +87,11 @@ Any request carrying an `Origin` header is refused, except the terminal WebSocke
 - The wrapper runs Claude in `tmux new-session -s heybuddy-<folder>-<pid>` with status off, mouse on,
   destroy-unattached on (closing the Mac tab ends it), and hands the environment over through a 0600 file.
 - The server lists `heybuddy-*` tmux sessions and attaches with `tmux -u attach-session -t =<id>` in a pty
-  (pty4j), relaying bytes. Scroll uses tmux copy-mode. Ported from Buddy's `terminal/` package.
+  (pty4j), relaying bytes. Every tmux call passes `-u`: opened from Finder the app has no LANG, and tmux would
+  otherwise turn the tabs in `list-sessions -F` into `_`. Scroll types SGR wheel events (`ESC[<64;1;1M` up,
+  `ESC[<65;1;1M` down, one per 3 lines) into the attached pane; with mouse on, tmux passes them to a fullscreen
+  mouse app (Claude Code's `"tui": "fullscreen"`) or scrolls a normal pane in copy-mode, which typing leaves.
+  Ported from Buddy's `terminal/` package.
 
 ## Mac setup checks (in this order)
 

@@ -267,7 +267,10 @@ class ApiTest {
 
         sockets.webSocket("/terminal/heybuddy-my-app-42?ticket=$ticket&cols=100&rows=30", request = { header(HttpHeaders.Origin, "null") }) {
             send(Frame.Text("{\"resize\":{\"cols\":120,\"rows\":40}}"))
-            send(Frame.Text("{\"scroll\":5}"))
+            // 7 lines = two wheel steps up, written into the pane (the echo pipe sends them back).
+            send(Frame.Text("{\"scroll\":7}"))
+            val wheel = incoming.receive() as Frame.Binary
+            assertEquals("\u001b[<64;1;1M".repeat(2), String(wheel.readBytes()))
             send(Frame.Binary(true, "ls\r".toByteArray()))
             val echoed = incoming.receive() as Frame.Binary
             assertEquals("ls\r", String(echoed.readBytes()))

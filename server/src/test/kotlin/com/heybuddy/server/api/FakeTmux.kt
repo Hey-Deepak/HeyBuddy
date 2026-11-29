@@ -9,18 +9,11 @@ import kotlinx.coroutines.flow.receiveAsFlow
 
 class FakeTmux(var sessions: List<TmuxSession>) : TmuxRunner {
 
-    val scrolls = mutableListOf<Int>()
-
     override val tmuxPath = "/fake/tmux"
 
     override fun baseCommand() = listOf("/fake/tmux")
 
     override fun listSessions() = sessions
-
-    override fun scrollPane(session: String, lines: Int): Boolean {
-        scrolls.add(lines)
-        return true
-    }
 
     override fun cancelPaneMode(session: String) = Unit
 }

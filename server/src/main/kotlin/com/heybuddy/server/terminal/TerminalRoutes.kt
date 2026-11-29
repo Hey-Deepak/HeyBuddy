@@ -102,7 +102,7 @@ private suspend fun DefaultWebSocketServerSession.attach(api: ApiDependencies, i
             close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, REASON_PHONE_REMOVED))
             return
         }
-        relay(pipe, CopyModeScroller(api.tmux, id))
+        relay(pipe, CopyModeScroller(tmux = api.tmux, session = id, writeToPane = pipe::write))
     } finally {
         api.liveTerminals.remove(deviceId, this)
         pipe.close()
