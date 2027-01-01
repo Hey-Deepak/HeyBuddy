@@ -1,0 +1,13 @@
+{
+  "name": "buddy",
+  "displayName": "Buddy",
+  "version": "0.1.0",
+  "description": "An assistant of your own that comes empty, learns from how you work, speaks first, and keeps all it knows in plain files of yours",
+  "author": {
+    "name": "Hey-Deepak"
+  },
+  "homepage": "https://github.com/Hey-Deepak/HeyBuddy",
+  "license": "Apache-2.0",
+  "hooks": "./hooks/understanding.json",
+  "keywords": ["assistant", "memory", "helpers"]
+}

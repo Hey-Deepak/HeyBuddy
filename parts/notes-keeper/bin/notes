@@ -1,0 +1,949 @@
+#!/usr/bin/python3 -IBXutf8
+"""notes: the history of the notes Claude Code reads
+
+  notes status                    how many notes are kept, and when they were last looked at
+  notes log [file]                what changed when, the newest first
+  notes show <file> [version]     print a note as it was
+  notes restore <file> [version]  put a note back as it was; what is there now is kept first
+  notes undo <message>            put back every note that a message named, and no other
+
+<file> is a path or the end of one, in quotes if it has a space: notes log "my rules/git.md".
+For log and restore it can also be the path of a folder.
+Versions are counted across all notes, so the numbers of one note have gaps.
+Without a version, show prints the last text and restore goes back before the last change.
+"""
+
+import collections
+import contextlib
+import errno
+import functools
+import hashlib
+import itertools
+import json
+import os
+import re
+import shlex
+import signal
+import sqlite3
+import stat
+import sys
+import time
+import unicodedata
+import zlib
+
+HOME = os.path.realpath(os.path.expanduser("~"))
+CLAUDE = os.path.abspath(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"))
+REAL_CLAUDE = os.path.realpath(CLAUDE)
+USUAL_HISTORY = os.path.abspath(os.path.expanduser("~/.local/state/notes-keeper"))
+HISTORY = os.path.normpath(os.path.expanduser(os.environ.get("NOTES_KEEPER_DIR") or USUAL_HISTORY))
+DATABASE = os.path.join(HISTORY, "history.db")
+# Lies outside the history, so that a deleted history is noticed.
+MARKER = os.path.join(os.environ.get("CLAUDE_PLUGIN_DATA") or HISTORY, "history")
+# 1 when a person sits there, 0 in a job like `claude -p`. Measured, the docs do not mention it.
+ATTENDED = os.environ.get("CLAUDE_CODE_SESSION_ATTENDED")
+
+IN_CLAUDE = ("CLAUDE.md", "rules", "skills", "agents", "commands", "output-styles", "projects/*/memory")
+IN_PROJECT = ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", ".claude/CLAUDE.md",
+              ".claude/rules", ".claude/skills", ".claude/agents", ".claude/commands", ".claude/output-styles")
+SKILL = re.compile(r"(%s|.*/\.claude)/skills/[^/]+" % re.escape(CLAUDE))
+
+# What Claude Code brings back by itself.
+FROM_ELSEWHERE = [os.path.realpath(os.path.join(CLAUDE, *folder)) for folder in (["plugins"], ["skills", "synced"])]
+# What git and package managers put there, and what an editor needs for a moment.
+NO_NOTE = re.compile(r"\.git|\.trash|\.venv|venv|node_modules|__pycache__|\.DS_Store|.*~|#.*#|\.#.*|.*\.(swp|tmp)(\..*)?", re.IGNORECASE)
+SECRET = re.compile(r"""
+    secret | token | passw | credential | cookie | login | auth(?!or) | service.?account | settings.*json
+  | (api|ssh|private|access|deploy).?key | (?<![a-z])(keys?|env)(?![a-z]) | ^id_(rsa|dsa|ecdsa|ed25519)
+  | \.(pem|p8|p12|pfx|ppk|jks|keystore|kdbx|gpg|asc)$ | ^\.(?!claude$)
+""", re.VERBOSE | re.IGNORECASE)
+# The number at the beginning of a line, after other signs of a list or a heading.
+NUMBER, WORD = re.compile(r"^[\W_]*\d+[.)](?=[\W_])"), re.compile(r"[^\W_]+")
+# Some languages put no space after a sentence. Without the first bracket, a long line of dots takes minutes.
+END = re.compile(r"(?<![.!?])[.!?]+(?=\s)|[。！？।۔]+")
+HEADING = re.compile(rb"\s*#{1,6}\s")
+HEAD = re.compile(rb"(\xef\xbb\xbf)?---[ \t]*\r?\n\s*[\w-]+:.*?\n---[ \t]*(\r?\n|\Z)", re.DOTALL)
+# Opens a folder only to get to what is in it. Not every folder may be listed. macOS calls the last number O_EXEC, Python has no name for it.
+PASS = os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_PATH", 0x40000000)
+MEGABYTE = 1024 * 1024
+# So that one place alone cannot use up the time for all the others.
+MOST_FILES, MOST_BYTES = 10000, 50 * MEGABYTE
+
+NOT_ALL = "not all of it: the limit for one place is 10,000 files and 50 MB"
+TOO_BIG = "bigger than 1 MB"
+LEADS_OUT = "a link that leads out of the project"
+NOTHING_THERE = "a link into a folder without notes, like .git"
+HIDDEN = "hidden or named like a secret"
+NO_TEXT = "no plain text"
+# What a look can say about a note that was there and is now left out for a reason, or for none.
+GONE_NOW = {None: "is gone", NOTHING_THERE: "is gone", HIDDEN: "is gone", NO_TEXT: "is no plain text any more"}
+
+BLINK = 0.5  # seconds; an editor that swaps files lets a note vanish for a moment
+PATIENCE = 8  # seconds; Claude Code ends a hook after 10, and then nobody would read why
+# A note is lost if more than so many percent of its text stand nowhere any more, neither in itself nor in new or changed notes.
+# One that is gone has to stand elsewhere nearly as a whole. Tried on the notes of public projects: few are between the limits.
+GONE_FROM, CUT_FROM, REWRITTEN_FROM = 5, 50, 67
+LITTLE = 100  # letters; whoever fills a stub or corrects a sentence rewrites no note
+REWRITTEN, HEADLESS = "was mostly rewritten", "has no head any more (the part between two ---)"
+IN_PLURAL = {REWRITTEN: "were mostly rewritten", HEADLESS: "have no head any more (the part between two ---)"}
+MANY = 10  # more losses than this are told by their number
+FEW = 3
+LINES = 50
+
+TABLES = """
+    BEGIN IMMEDIATE;
+    CREATE TABLE IF NOT EXISTS texts (digest BLOB PRIMARY KEY, text BLOB);
+    -- One row for each change. What one look found has one number. A note that is gone has no digest.
+    CREATE TABLE IF NOT EXISTS versions (path BLOB, number INTEGER, time REAL, digest BLOB, size INTEGER, mode INTEGER,
+        PRIMARY KEY (path, number));
+    -- Settled: up to this version every loss is told. Real: where the file was, if a link was on the way.
+    CREATE TABLE IF NOT EXISTS notes (path BLOB PRIMARY KEY, newest INTEGER, settled INTEGER, real BLOB, project BLOB);
+    -- What each message told of: the notes, and the version that was lost. Without a message: what was put back.
+    CREATE TABLE IF NOT EXISTS losses (message TEXT, path BLOB, number INTEGER, PRIMARY KEY (message, path));
+    -- What Claude needs to undo a message, until the person writes in this session. With a project: also for sessions that begin there.
+    CREATE TABLE IF NOT EXISTS handovers (message TEXT, entries TEXT, session TEXT, project BLOB, PRIMARY KEY (message, session));
+    -- Only the last look, and what the next person still has to hear.
+    CREATE TABLE IF NOT EXISTS looks (time REAL, folders TEXT, skipped TEXT, news TEXT);
+    COMMIT;
+"""
+
+Note = collections.namedtuple("Note", "text digest mode real project")
+Newest = collections.namedtuple("Newest", "number settled digest mode real project")
+State = collections.namedtuple("State", "digest mode number")
+Old = collections.namedtuple("Old", "number digest size letters sentences head")  # the headings are only among the letters
+Loss = collections.namedtuple("Loss", "path root what old now rest found")  # found: what of the missing rest stands in other notes
+GONE = Note(b"", None, None, None, None)
+
+
+class Problem(Exception):
+    """Something the person should read as it is."""
+
+
+# Finding the notes
+
+
+class Look:
+    """One walk through all places with notes: those of the config folder, and those of the project if its folder is there."""
+
+    def __init__(self, project):
+        self.roots = [CLAUDE] + [project] * os.path.isdir(project)
+        self.places = []
+        self.notes = {}
+        self.skipped = {}  # path: why it was not read
+        self.seen = set()  # folders, by where they really are
+        for root, places in zip(self.roots, (IN_CLAUDE, IN_PROJECT)):
+            for place in places:
+                self.places.append(os.path.join(root, place.split("/*")[0]))
+                self.walk(root, place.split("/"), root if places == IN_PROJECT else "")
+
+    def walk(self, root, steps, project):
+        """Read everything in a place, the upper folders first."""
+        queue = collections.deque([(os.path.join(root, steps[0]), os.path.join(project or REAL_CLAUDE, steps[0]), steps[1:], False)])
+        files = size = 0
+        while queue:
+            path, *rest = queue.popleft()
+            if files == MOST_FILES or size > MOST_BYTES:
+                self.skipped[os.path.dirname(path)] = NOT_ALL
+                continue
+            files += 1
+            try:
+                queue.extend(self.visit(project, path, *rest))
+            except OSError as error:
+                if error.errno not in (errno.ENOENT, errno.ENOTDIR):
+                    self.skipped[path] = error.strerror
+            size += len(self.notes.get(path, GONE).text)
+
+    def visit(self, project, path, real, steps, hidden):
+        """Read a file, or return what there is to visit in a folder. It is judged by where it really is, too."""
+        info, names = os.lstat(real), [os.path.basename(path)]
+        if stat.S_ISLNK(info.st_mode):
+            real = where_it_leads(real)
+            if project and not is_in(real, project):
+                self.skipped[path] = LEADS_OUT
+                return []
+            info = os.stat(real)
+            names += names_on_the_way(real, project)
+        if is_in(real, *FROM_ELSEWHERE):
+            return []
+        # A place of one's own can be a link to anywhere, for instance into a folder with all settings. It is not judged.
+        if project or steps is None:
+            if any(map(NO_NOTE.fullmatch, names)):
+                if len(names) > 1:
+                    self.skipped[path] = NOTHING_THERE
+                return []
+            hidden = hidden or any(map(SECRET.search, names))
+        if stat.S_ISDIR(info.st_mode):
+            if steps:
+                names, steps = os.listdir(real) if steps[0] == "*" else steps[:1], steps[1:]
+            elif real in self.seen:
+                return []
+            else:
+                self.seen.add(real)
+                names, steps = os.listdir(real), None
+            return [(os.path.join(path, name), os.path.join(real, name), steps, hidden) for name in names]
+        if stat.S_ISREG(info.st_mode) and not steps and path not in self.notes:
+            hidden = hidden and not real.lower().endswith(".md")
+            note = None if hidden or info.st_size > MEGABYTE else read(path, real, project or CLAUDE)
+            if note and b"\0" not in note.text:
+                self.notes[path] = note
+            else:
+                self.skipped[path] = HIDDEN if hidden else NO_TEXT if note else TOO_BIG
+        return []
+
+    def find(self, path, kept):
+        """The note at a path, also when only its spelling changed: on a Mac, GIT.md and git.md are the same file."""
+        if path not in self.notes and path not in self.skipped and os.path.lexists(path):
+            with contextlib.suppress(OSError, Problem):
+                return on_disk(path, kept)
+        return self.notes.get(path, GONE)
+
+    def what_became_of(self, path):
+        """A word about a note that was not found, or None if nobody can tell."""
+        return GONE_NOW.get(next((self.skipped[above] for above in upwards(path) if above in self.skipped), None))
+
+
+def where_it_leads(path):
+    """Like os.path.realpath, but without a look at other hosts. On some systems, that alone calls them."""
+    for _ in range(40):
+        folders = [] if is_in(path.lower(), "/net", "/network") else reversed(list(upwards(path)))
+        link = next(filter(os.path.islink, folders), None)
+        if not link:
+            return path
+        path = os.path.normpath(os.path.join(os.path.dirname(link), os.readlink(link), os.path.relpath(path, link)))
+    raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), path)
+
+
+def names_on_the_way(real, project):
+    """Every name from the project, or from the person's own folder, to where a link leads."""
+    start = project or (REAL_CLAUDE if is_in(real, REAL_CLAUDE) else HOME)
+    return [name for name in os.path.relpath(real, start).split("/") if name != ".."]
+
+
+def read(path, real=None, project=None):
+    """The file at a path. If a link is on the way, it really is at another one."""
+    real = real or os.path.realpath(path)
+    with open(real, "rb") as file:
+        text, mode = file.read(), stat.S_IMODE(os.fstat(file.fileno()).st_mode)
+    return Note(text, hashlib.sha256(text).digest(), mode, "" if real == path else real, project)
+
+
+def is_in(path, *folders):
+    return (path + "/").startswith(tuple(folder.rstrip("/") + "/" for folder in folders))
+
+
+def upwards(path):
+    """A path and every folder around it."""
+    yield path
+    while path != os.path.dirname(path):
+        path = os.path.dirname(path)
+        yield path
+
+
+# Keeping them
+
+
+def open_history():
+    if not os.path.isabs(HISTORY):
+        raise Problem("NOTES_KEEPER_DIR is \"%s\". It has to be a full path, or begin with ~/." % in_one_line(HISTORY))
+    os.makedirs(HISTORY, 0o700, exist_ok=True)
+    os.chmod(HISTORY, 0o700)
+    os.close(os.open(DATABASE, os.O_CREAT | os.O_RDWR, 0o600))
+    db = connect()
+    if not has_begun(db):
+        db.executescript(TABLES)
+    return db
+
+
+def connect():
+    return sqlite3.connect(DATABASE, timeout=3, isolation_level=None)
+
+
+def has_begun(db):
+    """Whether a look has ever ended."""
+    return db.execute("PRAGMA user_version").fetchone()[0] > 0
+
+
+@contextlib.contextmanager
+def changing(db):
+    """All of it is kept or nothing, and nobody else writes meanwhile."""
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        yield
+
+
+def newest_versions(db, places=()):
+    """{path: Newest} of the notes in these places, or of every note there ever was."""
+    within = " AND (%s)" % " OR ".join(["path = ? OR path > ? AND path < ?"] * len(places)) if places else ""
+    rows = db.execute("SELECT path, number, settled, digest, mode, real, project FROM notes JOIN versions USING (path) WHERE number = newest"
+                      + within, [os.fsencode(place + end) for place in places for end in ("", "/", "0")])  # a 0 comes after a /
+    return {os.fsdecode(path): Newest(*rest, os.fsdecode(real or b""), os.fsdecode(project)) for path, *rest, real, project in rows}
+
+
+def newest_number(db):
+    return (db.execute("SELECT number FROM versions ORDER BY rowid DESC LIMIT 1").fetchone() or [0])[0]
+
+
+def seen_before(db, known):
+    """The folders in which notes were looked for before. What another one brings along is nothing new."""
+    [folders] = db.execute("SELECT folders FROM looks").fetchone() or ["[]"]
+    return {newest.project for newest in known.values()}.union(json.loads(folders))
+
+
+def save(db, known, notes):
+    """Keep what is new, changed or gone, all of it under the next number."""
+    number, now, seen = newest_number(db) + 1, time.time(), seen_before(db, known)
+    for path, note in notes.items():
+        before = known.get(path)
+        if before and (before.digest, before.mode) == (note.digest, note.mode) and note.real in (None, before.real):
+            continue
+        if note.digest:
+            db.execute("INSERT OR IGNORE INTO texts VALUES (?, ?)", (note.digest, zlib.compress(note.text)))
+        db.execute("INSERT INTO versions VALUES (?, ?, ?, ?, ?, ?)", (os.fsencode(path), number, now, note.digest, len(note.text), note.mode))
+        db.execute("INSERT INTO notes VALUES (?, ?, ?, ?, ?) ON CONFLICT (path) DO UPDATE SET newest = excluded.newest, "
+                   "real = coalesce(excluded.real, real), project = coalesce(excluded.project, project)",
+                   (os.fsencode(path), number, 0 if note.project in seen else number,
+                    *(name if name is None else os.fsencode(name) for name in (note.real, note.project))))
+
+
+def settle(db, paths):
+    """Whatever happened to these notes until now is told and done."""
+    db.executemany("UPDATE notes SET settled = newest WHERE path = ? AND settled != newest", [(os.fsencode(path),) for path in paths])
+
+
+def remember(db, look):
+    """Write down when and where was looked, and return whether that was the first time."""
+    row = (time.time(), json.dumps(look.roots), json.dumps(look.skipped))
+    if db.execute("UPDATE looks SET time = ?, folders = ?, skipped = ?", row).rowcount:
+        return False
+    db.execute("INSERT INTO looks VALUES (?, ?, ?, NULL)", row)
+    db.execute("PRAGMA user_version = 1")
+    return True
+
+
+# Looking
+
+
+def take_a_look(db, project, event):
+    """Keep what is there now. After a turn and at the start of a session, also tell what is missing in two looks."""
+    judging = event["hook_event_name"] != "UserPromptSubmit" and ATTENDED != "0"  # what a job loses is told to the next person
+    # Looked at first and locked then, so that a slow look keeps no other session waiting.
+    number, look = newest_number(db), Look(project)
+    first = lost_notes(db, look, newest_versions(db, look.places)) if judging else {}
+    if first:
+        time.sleep(BLINK)
+        number, look = newest_number(db), Look(project)
+    with changing(db):
+        if newest_number(db) != number:
+            look = Look(project)  # somebody else has kept something newer
+        known, answer = newest_versions(db, look.places), {}
+        if judging:
+            losses = lost_notes(db, look, known)
+            undecided = losses.keys() - first.keys()
+            losses = worth_telling([loss for path, loss in losses.items() if path in first])
+            answer = tell(db, project, event, losses, look) if losses else {}
+            gone = [path for path in known if path not in look.notes and path not in undecided and look.what_became_of(path)]
+            save(db, known, {**look.notes, **dict.fromkeys(gone, GONE)})
+            settle(db, [path for path in (*look.notes, *gone) if path not in undecided])
+        else:
+            save(db, known, look.notes)
+        return remember(db, look), look, answer
+
+
+def lost_notes(db, look, known):
+    """{path: Loss} of the notes that lost too much since the last look for losses, also if one looks in the new and changed ones."""
+    seen, losses = seen_before(db, known), {}
+    changed = [path for path in {**known, **look.notes} if (
+        (known[path].settled, known[path].digest) != (known[path].number, look.notes.get(path, GONE).digest) if path in known
+        else look.notes[path].project in seen)]
+    digests = {look.notes[path].digest for path in changed if path in look.notes}
+    for path in sorted(known.keys() & set(changed)):
+        now = look.find(path, known[path].real)
+        sentences, what = sentences_of(now.text), REWRITTEN if now.digest else look.what_became_of(path)
+        before = before_the_loss(db, path, known[path].settled)
+        old = next((old for old in before if is_too_much(old.sentences - sentences, old, now)), None)
+        rest = old and old.sentences - sentences
+        if not old and now.digest and not head_of(now.text):  # Claude Code needs the head of an agent or a skill
+            old, what = next((old for old in before if old.head), None), HEADLESS
+            rest = old and sentences_of(old.head)
+        if not old or not what or old.digest in digests:
+            continue
+        if what == REWRITTEN and is_cut(old, len(now.text)):
+            left = len(now.text) / old.size
+            what = "was cut to %s" % ("about half" if left > 0.4 else "about a third" if left > 0.25 else "a small part")
+        if not now.digest and known[path].digest not in (None, old.digest):
+            what += " (it had {:,} bytes)".format(old.size)
+        losses[path] = Loss(path, known[path].project, what, old, now, rest, None)
+    wanted, new = together(loss.rest for loss in losses.values()), collections.Counter()
+    for path in look.notes.keys() & set(changed) if wanted else ():
+        before = path in known and as_of(db, path, known[path].settled)
+        new.update(those_of(look.notes[path].text, wanted) - those_of(text_of(db, before.digest) if before else b"", wanted))
+    return {path: loss for path, loss in losses.items() if loss.what == HEADLESS or is_too_much(loss.rest - new, loss.old, loss.now)}
+
+
+def before_the_loss(db, path, settled):
+    """The texts of a note since the last look for losses, the newest first, without those that were already cut."""
+    rows = db.execute("SELECT number, digest, size FROM versions WHERE path = ? AND number >= ? AND digest NOT NULL ORDER BY number",
+                      (os.fsencode(path), settled)).fetchall()
+    found = []
+    for number, digest, size in rows[:1] + rows[1:][-LINES:]:  # a job can write a note thousands of times
+        now = text_of(db, digest)
+        sentences = body_of(now)
+        letters = sum(sentences_of(now).values())
+        if not any(is_cut(old, size) and is_too_much(old.sentences - sentences, old, Note(now, digest, None, None, None)) for old in found):
+            found.insert(0, Old(number, digest, size, letters, sentences, head_of(now)))
+    return found
+
+
+def is_too_much(lost, old, now):
+    lost = sum(lost.values())
+    if now.digest and not is_cut(old, len(now.text)):
+        return 100 * lost > REWRITTEN_FROM * old.letters and lost > LITTLE
+    return 100 * lost > (CUT_FROM if now.digest else GONE_FROM) * old.letters
+
+
+def is_cut(old, size):
+    """Whether a note that lost much of its text is a shorter one now, and not a new one."""
+    return 3 * size < 2 * old.size
+
+
+def head_of(text):
+    """What is said about a note above its text, between two lines of three dashes."""
+    found = HEAD.match(text)
+    return found.group() if found else b""
+
+
+@functools.lru_cache(None)
+def sentences_of(text):
+    """The letters of each sentence of a text, without the signs of lists, headings, quotes, bold text and code, and without
+    capitals, and how many they are. Equal lines count once, and the head only if there is nothing else."""
+    text = text[len(head_of(text)):].strip() or text
+    lines = set(map(str.strip, text.decode(errors="surrogateescape").lower().splitlines())) - {""}
+    sentences = ("".join(WORD.findall(sentence)) for line in lines for sentence in END.split(NUMBER.sub("", line)))
+    found = collections.Counter(filter(None, sentences)) or collections.Counter(lines)  # nothing but signs
+    return collections.Counter({sentence: often * len(sentence) for sentence, often in found.items()})
+
+
+def body_of(text):
+    """The sentences of a note without its headings, for a heading that is gone is no lost text. They count if there is little else."""
+    everything = sentences_of(text)
+    body = sentences_of(b"\n".join(line for line in text[len(head_of(text)):].splitlines() if not HEADING.match(line)))
+    return body if 2 * sum(body.values()) > sum(everything.values()) else everything
+
+
+def those_of(text, wanted):
+    sentences = sentences_of(text)
+    return collections.Counter({each: sentences[each] for each in sentences.keys() & wanted.keys()})
+
+
+def together(counters):
+    return collections.Counter({sentence: often for counter in counters for sentence, often in counter.items()})
+
+
+def share(part, whole):
+    """How much of a text a part of it is, in percent."""
+    return 100 * sum(part.values()) // sum(whole.values())
+
+
+def worth_telling(losses):
+    """Leave out what a skill makes for itself, like a log: in a skill, only .md files are told, and the rest together with them."""
+    skills = [SKILL.match(loss.path) and SKILL.match(loss.path).group() for loss in losses]
+    told = {skill for skill, loss in zip(skills, losses) if loss.path.lower().endswith(".md")}
+    return [loss for skill, loss in zip(skills, losses) if skill in {None, *told}]
+
+
+# Telling
+
+
+def tell(db, project, event, losses, look):
+    """One line for the person. What Claude needs to put back all that it names is written down for the next message."""
+    look_for_the_rest(look, losses)
+    db.execute("UPDATE handovers SET project = NULL WHERE project = ?", (os.fsencode(project),))
+    said = ""
+    # What was written anew has a command of its own. "Put it back" is about what is gone, and must not undo somebody's work.
+    for rewritten in sorted({loss.what == REWRITTEN for loss in losses}, reverse=True):
+        named = [loss for loss in losses if (loss.what == REWRITTEN) == rewritten]
+        message, entries = os.urandom(4).hex(), sum_up(named, look)  # no number, for a new history would use it again
+        db.executemany("INSERT INTO losses VALUES (?, ?, ?)", [(message, os.fsencode(loss.path), loss.old.number) for loss in named])
+        db.execute("INSERT INTO handovers VALUES (?, ?, ?, ?)", (
+            message, "\n".join("- " + entry for entry in entries), event.get("session_id"), os.fsencode(project)))
+        line = " %s." % "; ".join(entries[:FEW] + ["and more"] * (len(entries) > FEW))
+        if rewritten:
+            line += " The old text is kept."
+        elif any(map(is_missing, named)):
+            line += " Say \"put %s back\" if that was not wanted." % ("it" if len(named) == 1 else "them")
+        said = line + said
+    return {"systemMessage": "notes-keeper:" + said}
+
+
+def is_missing(loss):
+    """Whether some of the missing text stands nowhere else."""
+    return share(loss.found, loss.rest) < 100
+
+
+def look_for_the_rest(look, losses):
+    """Write down what of the missing text stands in other notes, changed or not."""
+    wanted, everywhere = together(loss.rest for loss in losses), collections.Counter()
+    look.stands = {path: those_of(note.text, wanted) for path, note in look.notes.items()}
+    for sentences in look.stands.values():
+        everywhere.update(sentences)
+    for number, loss in enumerate(losses):
+        own = look.stands.get(loss.path, {})
+        losses[number] = loss._replace(found={sentence: min(often, everywhere[sentence] - own.get(sentence, 0)) for sentence, often in loss.rest.items()})
+
+
+def pass_on(db, project, session):
+    """After a restart or /clear, the last line in this project is still meant. In a window that was open before, it was never shown."""
+    db.execute("INSERT OR IGNORE INTO handovers SELECT message, entries, ?, project FROM handovers WHERE project = ? GROUP BY message ORDER BY min(rowid)",
+               (session, os.fsencode(project)))
+
+
+def hand_over(db, session):
+    """Give Claude what it needs, unseen. After a turn it would be shown, and Claude would answer for the person."""
+    rows = db.execute("SELECT entries, message FROM handovers WHERE session = ? ORDER BY rowid", (session,)).fetchall()
+    if not rows:
+        return {}
+    db.execute("UPDATE handovers SET project = NULL WHERE message IN (SELECT message FROM handovers WHERE session = ?)", (session,))
+    db.execute("DELETE FROM handovers WHERE session = ?", (session,))
+    meanings = ["Only if they ask for this one, this command undoes it:"] * (len(rows) - 1) + ["\"Put it back\" means this command. It touches nothing else:"]
+    return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": "\n".join([
+        "notes-keeper: The person has read a line about this, and decides.",
+        *("%s\n%s\n  %s" % (entries, meaning, undo_command(message)) for (entries, message), meaning in zip(rows, meanings)),
+        # Without this, Claude writes the note anew from what it remembers.
+        "If they want it back, run the command. Do not write the text yourself: only the command brings back exactly what was there.",
+        "If their message is about something else, go on with that and do not mention this."])}}
+
+
+def undo_command(message):
+    """The command as it works in every terminal, also where no setting of Claude Code is known."""
+    command = "%s undo %s" % (shlex.quote(os.path.abspath(__file__)), message)
+    return command if HISTORY == USUAL_HISTORY else "NOTES_KEEPER_DIR=%s %s" % (shlex.quote(HISTORY), command)
+
+
+def sum_up(losses, look):
+    """What happened: an entry for each loss, or for a whole folder without any note left."""
+    alive = {folder for path in look.notes for folder in upwards(path)}
+    groups = in_groups(losses, lambda loss: emptied_folder(loss, alive))
+    return [describe(group, look) for group in (groups if len(groups) <= MANY else in_groups(losses, lambda loss: loss.root))]
+
+
+def in_groups(losses, key):
+    """Losses with the same key together, but never one that is missing with one that is not."""
+    groups = collections.defaultdict(list)
+    for loss in losses:
+        groups[key(loss), is_missing(loss)].append(loss)
+    return list(groups.values())
+
+
+def emptied_folder(loss, alive):
+    """The highest folder around a note in which none is left, or the note itself."""
+    path = loss.path
+    while path != loss.root and os.path.dirname(path) not in alive:
+        path = os.path.dirname(path)
+    return path
+
+
+def describe(losses, look):
+    """One note, or several as one."""
+    [loss, *others], left = losses, [loss for loss in losses if loss.now.digest]
+    what = IN_PLURAL.get(loss.what) if len({loss.what for loss in losses}) == 1 else None
+    what = what or ("are gone" if not left else "were cut short" if left == losses else "are gone or cut short")
+    line = "%s %s" % ((notes_in_their_folder([loss.path for loss in losses]), what) if others else (short(loss.path), loss.what))
+    found, place = where_it_stands(losses, look)
+    return line if found < 50 else line + ", but %s of %s text stands in %s%s" % (
+        "all" if found == 100 else "%d%%" % found, "the missing" if left else "their" if others else "its", place, " too" * (found < 100))
+
+
+def where_it_stands(losses, look):
+    """How much of the missing text stands in other notes, in percent, and in which one."""
+    rest, paths = together(loss.rest for loss in losses), {loss.path for loss in losses}
+    found = share(together(loss.found for loss in losses), rest)
+    shares = {path: share(sentences & rest, rest) for path, sentences in look.stands.items() if path not in paths}
+    best = max(shares, key=shares.get, default=None)
+    # A few common lines stand everywhere. They are not worth hiding the one note that matters.
+    if best and (shares[best] == found or found < 100 and shares[best] > found - 5):
+        return shares[best], short(best)
+    return found, "other notes"
+
+
+def notes_in_their_folder(paths):
+    return "%s in %s" % (count(len(paths), "note"), short(os.path.commonpath([os.path.dirname(path) for path in paths])))
+
+
+def in_one_line(path):
+    """The path with every character written out that is invisible or breaks the line."""
+    return "".join(char if char.isprintable() and char != "\\" else char.encode("unicode_escape").decode() for char in path)
+
+
+def as_it_was(printed):
+    """The path that in_one_line was given."""
+    escapes = r"\\(\\|[tnr]|x[0-9a-f]{2}|u[0-9a-f]{4}|U[0-9a-f]{8})"
+    return re.sub(escapes, lambda found: found.group().encode().decode("unicode_escape"), printed)
+
+
+def short(path):
+    home = os.path.join(os.path.expanduser("~"), "")
+    return in_one_line("~/" + path[len(home):] if path.startswith(home) else path)
+
+
+def count(number, thing):
+    return "{:,} {}{}".format(number, thing, "" if number == 1 else "s")
+
+
+def moment(seconds):
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(seconds))
+
+
+def reason(error):
+    if isinstance(error, Problem):
+        return str(error)
+    if isinstance(error, OSError) and error.filename:
+        return "%s: %s" % (error.strerror, short(os.fsdecode(error.filename)))
+    return "%s: %s" % (type(error).__name__, " ".join(str(error).split()))
+
+
+# Claude Code's events
+
+
+def hook():
+    """Answer one event. Whatever goes wrong, the session goes on."""
+    signal.signal(signal.SIGALRM, give_up)
+    signal.alarm(PATIENCE)
+    try:
+        answer, code = respond(json.loads(sys.stdin.buffer.read())), 0
+    except Exception as error:
+        answer, code = {"systemMessage": "notes-keeper: nothing is being kept at the moment. " + reason(error)}, 1
+    if answer:
+        print(json.dumps(answer), flush=True)
+    # A loss counts as told from now on. The sooner this ends, the less can come between.
+    os._exit(code)
+
+
+def give_up(*_):
+    raise Problem("A look at the notes took longer than %d seconds." % PATIENCE)
+
+
+def respond(event, news=None):
+    """What there is to say after an event."""
+    project = os.path.realpath(os.environ.get("CLAUDE_PROJECT_DIR") or event["cwd"])
+    try:
+        db = open_history()
+        is_first, look, answer = take_a_look(db, project, event)
+    except sqlite3.DatabaseError as error:
+        if news or type(error) is not sqlite3.DatabaseError:
+            raise  # busy or full, but not damaged
+        aside = os.path.join(HISTORY, time.strftime("damaged-%Y%m%d-%H%M%S.db"))
+        os.rename(DATABASE, aside)
+        return respond(event, "was damaged and is now %s" % short(aside))
+    if is_first and is_marked():
+        news = news or "in %s is gone" % short(HISTORY)
+    mark()
+    if news:
+        db.execute("UPDATE looks SET news = ?", ("notes-keeper: the history %s. A new one begins with %s." % (
+            news, count(len(look.notes), "note")),))
+    [news] = db.execute("SELECT news FROM looks").fetchone()
+    if news and ATTENDED != "0":
+        db.execute("UPDATE looks SET news = NULL")
+        answer["systemMessage"] = " ".join(filter(None, (news, answer.get("systemMessage"))))
+    if event["hook_event_name"] == "SessionStart" and event.get("source") != "compact":
+        pass_on(db, project, event.get("session_id"))
+    # An older Claude Code does not say whether somebody is there, and a text for Claude would spoil the answer of a job.
+    if event["hook_event_name"] == "UserPromptSubmit" and ATTENDED == "1":
+        answer.update(hand_over(db, event.get("session_id")))
+    return answer
+
+
+def is_marked():
+    """Whether there was a history here before."""
+    with contextlib.suppress(OSError), open(MARKER, "rb") as file:
+        return file.read() == os.fsencode(HISTORY)
+
+
+def mark():
+    if not is_marked():
+        with contextlib.suppress(OSError):
+            os.makedirs(os.path.dirname(MARKER), exist_ok=True)
+            with open(MARKER, "wb") as file:
+                file.write(os.fsencode(HISTORY))
+
+
+# The commands
+
+
+def status(db):
+    notes = sum(1 for newest in newest_versions(db).values() if newest.digest)
+    [versions, oldest] = db.execute("SELECT count(*), min(time) FROM versions").fetchone()
+    [when, folders, skipped] = db.execute("SELECT time, folders, skipped FROM looks").fetchone()
+    print("%s, %s%s." % (count(notes, "note"), count(versions, "version"), ", the oldest from " + moment(oldest) if oldest else ""))
+    print("Last look: %s, in %s." % (moment(when), " and ".join(map(short, json.loads(folders)))))
+    skipped = json.loads(skipped)
+    if skipped:
+        print("Not kept: %s." % ("1 file or folder" if len(skipped) == 1 else "{:,} files or folders".format(len(skipped))))
+    for why, paths in itertools.groupby(sorted(skipped, key=lambda path: (skipped[path], not path.endswith(".md"), path)), key=skipped.get):
+        paths = list(paths)
+        for path in paths[:FEW]:
+            print("  %s (%s)" % (short(path), why))
+        if len(paths) > FEW:
+            print("  and {:,} more ({})".format(len(paths) - FEW, why))
+    size = sum(os.path.getsize(os.path.join(HISTORY, name)) for name in os.listdir(HISTORY))
+    print("The history is in {}, {:,} KB.".format(short(HISTORY), size // 1024))
+
+
+def log(db, name=None):
+    paths, now = None if name is None else set(notes_called(db, name)), newest_versions(db)
+    lines = 0
+    rows = db.execute("SELECT number, time, path, digest, size FROM versions ORDER BY number DESC, path")
+    for (number, when), changes in itertools.groupby(rows, key=lambda row: row[:2]):
+        changes = [(os.fsdecode(path), digest, size) for _, _, path, digest, size in changes]
+        changes = [change for change in changes if paths is None or change[0] in paths]
+        if lines + min(len(changes), MANY) > LINES and (paths is None or len(paths) > 1):
+            print("There are older versions. `notes log <file>` lists all of one note.")
+            break
+        if len(changes) > MANY:
+            gone = sum(1 for _, digest, _ in changes if not digest)
+            print("%5d  %s  %14s%s" % (number, moment(when), count(len(changes), "note"), ", %d of them gone" % gone if gone else ""))
+            lines += 1
+            continue
+        for path, digest, size in changes:
+            print("%5d  %s  %14s  %s" % (number, moment(when), count(size, "byte") if digest else "was gone" if now[path].digest else "gone", short(path)))
+        lines += len(changes)
+
+
+def show(db, name, version=None):
+    paths = notes_called(db, name)
+    if len(paths) > 1:
+        raise Problem("%s is a folder with these notes:\n  %s" % (in_one_line(name), "\n  ".join(map(short, paths))))
+    [path] = paths
+    if version is None:
+        [digest] = db.execute("SELECT digest FROM versions WHERE path = ? AND digest NOT NULL ORDER BY number DESC",
+                              (os.fsencode(path),)).fetchone()
+    else:
+        state = as_of(db, path, existing_number(db, version))
+        if not state:
+            raise Problem("%s was gone or not yet known at version %s. `notes log` lists its versions." % (short(path), version))
+        digest = state.digest
+    sys.stdout.buffer.write(text_of(db, digest))
+
+
+def restore(db, name, version=None):
+    number = None if version is None else existing_number(db, version)
+    put_back(db, dict.fromkeys(notes_called(db, name), number))
+
+
+def undo(db, message):
+    told = db.execute("SELECT path, number FROM losses WHERE message = ?", (message,)).fetchall()
+    if not told:
+        raise Problem("There is no message %s in this history." % in_one_line(message))
+    put_back(db, {os.fsdecode(path): number for path, number in told})
+
+
+def put_back(db, numbers):
+    """Put notes back as they were at a version, {path: number}. Without a number, go back before the last change."""
+    there, left = keep_what_is_there(db, numbers)
+    now = newest_versions(db)
+    newest = max((now[path].number for path in there), default=0)
+    if None in numbers.values() and db.execute("SELECT 1 FROM losses WHERE message = '' AND number = ?", (newest,)).fetchone():
+        print("Nothing to do, %s already back. For another version, name it: `notes log` lists them." % what_is(list(there)))
+        return
+    numbers = {path: newest - 1 if number is None else number for path, number in numbers.items()}
+    old = {path: state for path in there for state in [as_of(db, path, numbers[path])] if state}
+    if not old and not left:
+        raise Problem("%s not there at version %d, but gone or not yet known. `notes log` lists the versions." % (
+            what_is(there, "was", "were"), max(numbers.values())))
+    todo = [path for path in old if old[path][:2] != (now[path].digest, now[path].mode)]
+    done = {}
+    with changing(db):
+        for path in todo:  # until it is back, it is lost: if this is cut off, the next look tells
+            db.execute("UPDATE notes SET settled = ? WHERE path = ?", (old[path].number, os.fsencode(path)))
+    for path in todo:
+        try:
+            real, meanwhile = where_it_belongs(path, now[path].real), on_disk(path, now[path].real)
+            if meanwhile != there[path]:
+                with changing(db):
+                    save(db, now, {path: meanwhile})
+            text = text_of(db, old[path].digest)
+            write(real, text, old[path].mode)
+            done[path] = Note(text, old[path].digest, old[path].mode, "" if real == path else real, None)
+        except (Problem, OSError) as error:
+            error.filename = path  # it can be a name inside an open folder
+            left[path] = reason(error)
+    with changing(db):
+        save(db, newest_versions(db), done)
+        settle(db, todo)
+        db.executemany("INSERT OR REPLACE INTO losses SELECT '', path, newest FROM notes WHERE path = ?", [(os.fsencode(path),) for path in done])
+    if left:
+        whole = len(old) + len(set(left) - set(old))
+        why = "\n  ".join(left.values())
+        raise Problem(why if whole == 1 else "{:,} of {} are back.\n  {}".format(whole - len(left), count(whole, "note"), why))
+    if not done:
+        print("Nothing to do, %s already as before." % what_is(old))
+        return
+    print("%s back%s." % (what_is(done), as_of_when(db, {numbers[path] for path in done})))
+    if any(there[path].digest for path in done):
+        print("What was there until now is kept as version %d." % max(now[path].number for path in done))
+
+
+def keep_what_is_there(db, paths):
+    """Keep the files at these paths, whatever they are. Return {path: Note}, and {path: why} for those to leave alone."""
+    there, left = {}, {}
+    with changing(db):
+        known = newest_versions(db)
+        for path in paths:
+            try:
+                there[path] = on_disk(path, known[path].real)
+            except (Problem, OSError) as error:
+                left[path] = reason(error)
+        save(db, known, there)
+    return there, left
+
+
+def where_it_belongs(path, kept):
+    """Where a note really is, if the way to it is still the one on which it was kept."""
+    real = os.path.realpath(path)
+    if real not in (path, kept):
+        raise Problem("%s leads to %s now. It is left alone." % (short(path), short(real)))
+    for link in filter(os.path.islink, upwards(os.path.dirname(path))):
+        if not os.path.isdir(os.path.dirname(os.path.realpath(link))):
+            raise Problem("%s leads to %s, and that is not there now. It is left alone." % (short(link), short(os.path.realpath(link))))
+    return real
+
+
+def on_disk(path, kept):
+    """What is at the path of a note now."""
+    real = where_it_belongs(path, kept)
+    try:
+        return read(path, real) if stat.S_ISREG(os.stat(real).st_mode) else GONE
+    except (FileNotFoundError, NotADirectoryError):
+        return GONE
+
+
+def what_is(paths, one="is", more="are"):
+    [path, *others] = paths
+    return "%s %s" % (notes_in_their_folder(paths), more) if others else "%s %s" % (short(path), one)
+
+
+def as_of_when(db, numbers):
+    """The version and its date, if it is the same for all."""
+    if len(numbers) > 1:
+        return ""
+    [number] = numbers
+    return " as of version %d (%s)" % (number, moment(db.execute("SELECT time FROM versions WHERE number = ?", (number,)).fetchone()[0]))
+
+
+def write(path, text, mode):
+    """Nobody ever sees half a note: it is written under another name and swapped in. All of it happens in one open folder."""
+    name, unfinished = os.path.basename(path), os.urandom(8).hex() + ".tmp"
+    folder = open_folder(os.path.dirname(path))
+    inside = {"src_dir_fd": folder, "dst_dir_fd": folder}
+    try:
+        with open(os.open(unfinished, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=folder), "wb") as file:
+            try:
+                file.write(text)
+                file.flush()
+                os.fchmod(file.fileno(), mode)
+                try:
+                    os.replace(unfinished, name, **inside)
+                except IsADirectoryError:
+                    os.rename(name, name + ".folder", **inside)
+                    print("The folder that had this name is now %s." % short(path + ".folder"))
+                    os.replace(unfinished, name, **inside)
+            except BaseException:
+                os.unlink(unfinished, dir_fd=folder)
+                raise
+    finally:
+        os.close(folder)
+
+
+def open_folder(path):
+    """Open a folder name by name, and make what is missing. Never through a link: the way had none, so one that is there now is new."""
+    above, name = os.path.split(path)
+    if not name:
+        return os.open(path, PASS)
+    above = open_folder(above)
+    try:
+        with contextlib.suppress(FileNotFoundError):
+            return os.open(name, PASS, dir_fd=above)
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(name, dir_fd=above)
+        return os.open(name, PASS, dir_fd=above)
+    finally:
+        os.close(above)
+
+
+def notes_called(db, name):
+    """The note with this path, or all notes of this folder, or the only note whose path ends like this."""
+    known = newest_versions(db)
+    spellings = (as_it_was(name), name)  # copied from a message, or typed by hand
+    for typed in map(os.path.expanduser, spellings):
+        for full in map(same, (os.path.abspath(typed), os.path.realpath(typed))):
+            found = [path for path in known if same(path) == full] or notes_of(full, known)
+            if found:
+                return sorted(found)
+    # What leads somewhere from here is a path, and not only the end of one.
+    if not any(os.path.lexists(typed) or "/" in typed and os.path.isdir(os.path.dirname(typed)) for typed in spellings):
+        found = sorted({path for path in known for typed in spellings if same(path).endswith("/" + same(typed))})
+        if len(found) > 1:
+            raise Problem("%d notes are called %s:\n  %s" % (len(found), in_one_line(name), "\n  ".join(map(short, found))))
+        if found:
+            print("notes: I take %s to mean %s." % (in_one_line(name), short(found[0])), file=sys.stderr)
+            return found
+    raise Problem("%s is none of the notes that are kept. `notes log` lists them." % in_one_line(name))
+
+
+def notes_of(folder, known):
+    """The notes of a folder, without those of another project inside it, for instance a worktree."""
+    inside = [path for path in known if is_in(same(path), folder)]
+    return [path for path in inside if known[path].project == CLAUDE or is_in(folder, same(known[path].project))] or inside
+
+
+def same(path):
+    """An umlaut can be written as one character or as two."""
+    return unicodedata.normalize("NFC", path)
+
+
+def begun_history():
+    """The history to read from, also where nothing may be written."""
+    if os.path.isabs(HISTORY) and os.path.exists(DATABASE):
+        db = connect()
+        if has_begun(db):
+            return db
+    try:
+        open_history()
+    except OSError as error:
+        raise Problem("There is no history, and none can begin. " + reason(error))
+    raise Problem("There is no history yet. It begins with the next message in Claude Code.")
+
+
+def existing_number(db, version):
+    if not version.isdecimal() or not 1 <= int(version) <= newest_number(db):
+        raise Problem("There is no version %s. `notes log` lists them." % in_one_line(version))
+    return int(version)
+
+
+def as_of(db, path, number):
+    """The State of a note at the time of a version, or None if it was not there."""
+    found = db.execute("SELECT digest, mode, number FROM versions WHERE path = ? AND number <= ? ORDER BY number DESC",
+                       (os.fsencode(path), number)).fetchone()
+    return State(*found) if found and found[0] else None
+
+
+def text_of(db, digest):
+    return zlib.decompress(db.execute("SELECT text FROM texts WHERE digest = ?", (digest,)).fetchone()[0])
+
+
+def main(words):
+    if words == ["hook"]:
+        return hook()
+    if not words or words[0] in ("help", "--help", "-h"):
+        return print(__doc__.strip())
+    commands = {"status": (status, 0, 0), "log": (log, 0, 1), "show": (show, 1, 2), "restore": (restore, 1, 2), "undo": (undo, 1, 1)}
+    command, least, most = commands.get(words[0], (None, 1, 0))
+    if not least <= len(words) - 1 <= most or "" in words:
+        sys.exit(__doc__.strip())
+    if command not in (restore, undo):
+        signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    try:
+        command(begun_history(), *words[1:])
+    except (Problem, OSError, sqlite3.Error) as error:
+        sys.exit("notes: " + reason(error))
+
+
+main(sys.argv[1:])

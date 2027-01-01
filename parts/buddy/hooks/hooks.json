@@ -1,0 +1,65 @@
+{
+  "description": "Buddy's pages at the start of its sessions, and a question before something is sent, published, paid or deleted",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/python3",
+            "args": ["-I", "${CLAUDE_PLUGIN_ROOT}/scripts/buddy.py", "hook"],
+            "timeout": 20
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/python3",
+            "args": ["-I", "${CLAUDE_PLUGIN_ROOT}/scripts/buddy.py", "hook"],
+            "timeout": 20
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/python3",
+            "args": ["-I", "${CLAUDE_PLUGIN_ROOT}/scripts/buddy.py", "hook"],
+            "timeout": 20
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "^(Bash|PowerShell|Monitor|Edit|Write|NotebookEdit|Artifact|SendUserFile|RemoteTrigger|ShareOnboardingGuide|CodeHost)$|^mcp__",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/python3",
+            "args": ["-I", "${CLAUDE_PLUGIN_ROOT}/scripts/buddy.py", "hook"],
+            "timeout": 20
+          }
+        ]
+      },
+      {
+        "matcher": "^(Read|Grep)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/bin/sh",
+            "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/for_buddy.sh", "buddy.py"],
+            "timeout": 20
+          }
+        ]
+      }
+    ]
+  }
+}

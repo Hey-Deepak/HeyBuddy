@@ -121,6 +121,13 @@ To find bugs and see which steps confuse people, the apps send **anonymous** usa
 - **Turn it off:** on the Mac and for `heybuddy`, set `HEYBUDDY_NO_ANALYTICS=1`.
 - If you build from source without our config files, analytics is off.
 
+## Parts
+
+Small plugins for Claude Code. They work without the Mac app and the phone, and each says in its own README what it does and what it can't.
+
+- [Buddy](parts/buddy): an assistant that begins empty, learns from how you work after your yes, speaks first, and waits before it sends or deletes.
+- [notes-keeper](parts/notes-keeper): keeps a history of the notes Claude Code reads, and says so when one is gone or cut short.
+
 ## Build from source
 
 You need JDK 17, Android SDK and Xcode 26 (for the iPhone app).

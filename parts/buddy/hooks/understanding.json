@@ -1,0 +1,70 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/python3",
+            "args": [
+              "-I",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/understanding.py",
+              "wake"
+            ],
+            "asyncRewake": true,
+            "timeout": 90
+          }
+        ]
+      },
+      {
+        "matcher": "startup",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "grep -qs '`[~/]' \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/buddy/open.md\" || exit 0; exec /usr/bin/python3 -I \"$CLAUDE_PLUGIN_ROOT/scripts/understanding.py\" hook",
+            "timeout": 20
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "^(AskUserQuestion|SubagentHandback)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/bin/sh",
+            "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/for_buddy.sh", "understanding.py"],
+            "timeout": 20
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "^AskUserQuestion$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/bin/sh",
+            "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/for_buddy.sh", "understanding.py"],
+            "timeout": 20
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/bin/sh",
+            "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/for_buddy.sh", "understanding.py"],
+            "timeout": 20
+          }
+        ]
+      }
+    ]
+  }
+}

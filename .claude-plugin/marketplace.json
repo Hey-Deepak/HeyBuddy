@@ -1,0 +1,17 @@
+{
+  "name": "heybuddy",
+  "description": "Small parts for people who use Claude Code. Each one solves one problem.",
+  "owner": { "name": "Hey-Deepak" },
+  "plugins": [
+    {
+      "name": "buddy",
+      "source": "./parts/buddy",
+      "description": "An assistant of your own that comes empty, learns from how you work, speaks first, and keeps all it knows in plain files of yours"
+    },
+    {
+      "name": "notes-keeper",
+      "source": "./parts/notes-keeper",
+      "description": "Keeps a history of CLAUDE.md, memory notes, rules, skills, agents and commands, and says so when one is gone or cut short"
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "name": "notes-keeper",
+  "version": "0.1.0",
+  "description": "Keeps a history of CLAUDE.md, memory notes, rules, skills, agents and commands, and says so when one is gone or cut short.",
+  "author": { "name": "Hey-Deepak" },
+  "license": "Apache-2.0",
+  "keywords": ["memory", "history", "restore", "rules", "skills"],
+  "network": { "hosts": [] }
+}
